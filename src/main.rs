@@ -1,8 +1,6 @@
 use std::{sync::mpsc, time::Duration};
 use violet::{colors::*, Fonts, Rect, Screen};
 
-const GITHUB_SNAPSHOT: &[&str] = &["nskpaun/NatesApps", "wonderdawg/violetos-hypernova"];
-
 const INSTALL: Rect = Rect::new(34, 650, 686, 800);
 const OPEN_AGENT: Rect = Rect::new(34, 1000, 686, 1140);
 const DETAILS_BACK: Rect = Rect::new(34, 1170, 686, 1310);
@@ -135,14 +133,7 @@ fn main() {
                         more = next;
                         if names.is_empty() { status = "No matching repositories".into(); }
                     }
-                    Err(error) => {
-                        if page == 1 {
-                            names = GITHUB_SNAPSHOT.iter().map(|name| (*name).to_owned()).collect();
-                            status = "Saved GitHub results · refresh to retry".into();
-                        } else {
-                            status = error;
-                        }
-                    }
+                    Err(error) => status = error,
                 }
                 break;
             }

@@ -100,10 +100,15 @@ impl App {
         let path = format!("/tmp/get-{sum}");
         let result = (|| {
             fs::write(&path, &data).map_err(|_| "Couldn't save download")?;
-            let cmd = format!("get-python {name} {sum} {title}");
+            let cmd = format!("install-app {name} {sum} {title}");
             let start = Instant::now();
             loop {
-                let answer = violet::sys(&cmd);
+                let answer = match violet::sys("consent install-apps").as_str() {
+                    "allow" => violet::sys(&cmd),
+                    "pending" => "pending".into(),
+                    "deny" => return Err("Install permission denied".into()),
+                    _ => return Err("Update VioletOS to install".into()),
+                };
                 match answer.as_str() {
                     "ok" => return Ok("Installed on Home".into()),
                     "needs-python" => return Ok("Pair a Mac to add Python".into()),

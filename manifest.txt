@@ -1,1 +1,1 @@
-caps: net
+caps: net install-apps

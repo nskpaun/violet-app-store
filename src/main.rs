@@ -1,3 +1,4 @@
+mod python;
 use std::{sync::mpsc, time::Duration};
 use violet::{colors::*, Fonts, Rect, Screen};
 
@@ -28,20 +29,29 @@ fn fetch(page: u32) -> Result<(Vec<String>, bool), String> {
     if !body.contains("\"items\"") {
         return Err("Unexpected GitHub response".into());
     }
-    let names = body.split("\"full_name\"").skip(1).filter_map(|part| {
-        let value = part.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
-        let (name, _) = value.split_once('"')?;
+    let value: serde_json::Value = serde_json::from_str(&body).map_err(|_| "Unexpected GitHub response")?;
+    let names = value["items"].as_array().ok_or("Missing repositories")?.iter().filter_map(|item| {
+        let name = item["full_name"].as_str()?;
         let (owner, repo) = name.split_once('/')?;
-        if [owner, repo].iter().all(|s| !s.is_empty() &&
-            s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))) {
-            Some(name.to_owned())
-        } else {
-            None
-        }
+        [owner, repo].iter().all(|s| !s.is_empty() && *s != "." && *s != ".." &&
+            s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))).then(|| name.to_owned())
     }).take(6).collect();
     let next = response.header("link").is_some_and(|value| value.contains("rel=\"next\""));
     Ok((names, next))
 }
+
+enum Detail {
+    Checking,
+    Python(std::sync::Arc<python::App>),
+    Native,
+    Failed(String),
+}
+enum Update {
+    Checked(u64, Result<Option<python::App>, String>),
+    Installed(Result<python::InstallRequest, String>),
+}
+
+enum InstallState { Available, Installing, NeedsPython(python::InstallRequest), Ready }
 
 fn main() {
     let mut screen = Screen::open().expect("no screen");
@@ -55,6 +65,11 @@ fn main() {
     let mut names: Vec<String> = Vec::new();
     let mut more = false;
     let mut selected: Option<String> = None;
+    let (updates, inbox) = mpsc::channel();
+    let mut detail = Detail::Checking;
+    let mut selection = 0;
+    let mut install = InstallState::Available;
+    let mut message = String::new();
     let mut install_info = false;
     let mut agent_error = false;
     let mut loading = true;
@@ -82,8 +97,31 @@ fn main() {
                 }
                 face.draw(&mut c, &shown, 34, baseline, color);
             }
-            small.draw(&mut c, "Automatic handoff unavailable", 34, 575, MUTED);
-            violet::button(&mut c, &face, INSTALL, "Install", PANEL, INK);
+            match &detail {
+                Detail::Checking => { small.draw(&mut c, "Checking app…", 34, 575, MUTED); }
+                Detail::Failed(error) => { small.draw(&mut c, error, 34, 575, MUTED); }
+                Detail::Native => {
+                    violet::button(&mut c, &face, INSTALL, "Install", PANEL, INK);
+                }
+                Detail::Python(_) => {
+                    small.draw(&mut c, "Python app", 34, 575, MUTED);
+                    let label = match install {
+                        InstallState::Installing => "Installing…",
+                        InstallState::Ready => "Installed",
+                        InstallState::NeedsPython(_) => "Retry setup",
+                        InstallState::Available => "Get",
+                    };
+                    violet::button(&mut c, &face, INSTALL, label, ACCENT, BACKGROUND);
+                    match install {
+                        InstallState::NeedsPython(_) => {
+                            small.draw(&mut c, "App added to Home.", 34, 887, INK);
+                            small.draw(&mut c, "Connect a Mac to add Python.", 34, 941, INK);
+                        }
+                        InstallState::Ready => { small.draw(&mut c, "Installed on Home", 34, 887, INK); }
+                        _ => { small.draw(&mut c, &message, 34, 887, INK); }
+                    }
+                }
+            }
             if install_info {
                 let message = if agent_error {
                     "Couldn't open My Dude"
@@ -125,6 +163,27 @@ fn main() {
         screen.show_all(&c);
 
         loop {
+            if let Ok(update) = inbox.try_recv() {
+                match update {
+                    Update::Checked(id, result) if id == selection => detail = match result {
+                        Ok(Some(app)) => Detail::Python(std::sync::Arc::new(app)),
+                        Ok(None) => Detail::Native,
+                        Err(error) => Detail::Failed(error),
+                    },
+                    Update::Checked(..) => continue,
+                    Update::Installed(result) => {
+                        install = match result {
+                            Ok(_) if violet::device::has_python() => InstallState::Ready,
+                            Ok(request) => InstallState::NeedsPython(request),
+                            Err(error) => {
+                                message = error;
+                                InstallState::Available
+                            }
+                        };
+                    }
+                }
+                break;
+            }
             if let Ok(result) = receive.try_recv() {
                 loading = false;
                 match result {
@@ -138,12 +197,17 @@ fn main() {
                 break;
             }
             match events.recv_timeout(Duration::from_millis(100)) {
-                Ok(e) if e.focus_gained() => break,
+                Ok(e) if e.focus_gained() || (e.kind == violet::device::LIFECYCLE && e.value == violet::device::APPS_CHANGED) => {
+                    if matches!(install, InstallState::NeedsPython(_)) && violet::device::has_python() {
+                        install = InstallState::Ready;
+                    }
+                    break;
+                }
                 Ok(e) if e.kind == violet::device::TOUCH_DOWN => {
                     if violet::HOME_BOX.contains(e.x, e.y) {
                         violet::home();
                     } else if selected.is_some() {
-                        if DETAILS_BACK.contains(e.x, e.y) {
+                        if !matches!(install, InstallState::Installing) && DETAILS_BACK.contains(e.x, e.y) {
                             selected = None;
                             break;
                         }
@@ -152,13 +216,43 @@ fn main() {
                             break;
                         }
                         if INSTALL.contains(e.x, e.y) {
-                            install_info = true;
+                            match &detail {
+                                Detail::Python(app) if matches!(install, InstallState::Available | InstallState::NeedsPython(_)) => {
+                                    let retry = match &install {
+                                        InstallState::NeedsPython(request) => Some(request.clone()),
+                                        _ => None,
+                                    };
+                                    install = InstallState::Installing;
+                                    message.clear();
+                                    let app = app.clone();
+                                    let updates = updates.clone();
+                                    std::thread::spawn(move || {
+                                        let result = match retry {
+                                            Some(request) => request.submit(),
+                                            None => app.install(),
+                                        };
+                                        let _ = updates.send(Update::Installed(result));
+                                    });
+                                }
+                                Detail::Native => install_info = true,
+                                _ => {}
+                            }
                             break;
                         }
                     } else if !loading {
                         if let Some((_, name)) = names.iter().enumerate()
                             .find(|(i, _)| repo_row(*i).contains(e.x, e.y))
                         {
+                            selection += 1;
+                            let id = selection;
+                            detail = Detail::Checking;
+                            install = InstallState::Available;
+                            message.clear();
+                            let repo = name.clone();
+                            let updates = updates.clone();
+                            std::thread::spawn(move || {
+                                let _ = updates.send(Update::Checked(id, python::discover(&repo)));
+                            });
                             selected = Some(name.clone());
                             install_info = false;
                             agent_error = false;

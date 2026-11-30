@@ -48,8 +48,10 @@ enum Detail {
 }
 enum Update {
     Checked(u64, Result<Option<python::App>, String>),
-    Installed(Result<String, String>),
+    Installed(Result<python::InstallRequest, String>),
 }
+
+enum InstallState { Available, Installing, NeedsPython(python::InstallRequest), Ready }
 
 fn main() {
     let mut screen = Screen::open().expect("no screen");
@@ -66,8 +68,7 @@ fn main() {
     let (updates, inbox) = mpsc::channel();
     let mut detail = Detail::Checking;
     let mut selection = 0;
-    let mut installing = false;
-    let mut installed = false;
+    let mut install = InstallState::Available;
     let mut message = String::new();
     let mut install_info = false;
     let mut agent_error = false;
@@ -104,9 +105,21 @@ fn main() {
                 }
                 Detail::Python(_) => {
                     small.draw(&mut c, "Python app", 34, 575, MUTED);
-                    let label = if installing { "Installing…" } else if installed { "Installed" } else { "Get" };
+                    let label = match install {
+                        InstallState::Installing => "Installing…",
+                        InstallState::Ready => "Installed",
+                        InstallState::NeedsPython(_) => "Retry setup",
+                        InstallState::Available => "Get",
+                    };
                     violet::button(&mut c, &face, INSTALL, label, ACCENT, BACKGROUND);
-                    small.draw(&mut c, &message, 34, 887, INK);
+                    match install {
+                        InstallState::NeedsPython(_) => {
+                            small.draw(&mut c, "App added to Home.", 34, 887, INK);
+                            small.draw(&mut c, "Connect a Mac to add Python.", 34, 941, INK);
+                        }
+                        InstallState::Ready => { small.draw(&mut c, "Installed on Home", 34, 887, INK); }
+                        _ => { small.draw(&mut c, &message, 34, 887, INK); }
+                    }
                 }
             }
             if install_info {
@@ -159,9 +172,14 @@ fn main() {
                     },
                     Update::Checked(..) => continue,
                     Update::Installed(result) => {
-                        installing = false;
-                        installed = result.is_ok();
-                        message = result.unwrap_or_else(|error| error);
+                        install = match result {
+                            Ok(_) if violet::device::has_python() => InstallState::Ready,
+                            Ok(request) => InstallState::NeedsPython(request),
+                            Err(error) => {
+                                message = error;
+                                InstallState::Available
+                            }
+                        };
                     }
                 }
                 break;
@@ -179,12 +197,17 @@ fn main() {
                 break;
             }
             match events.recv_timeout(Duration::from_millis(100)) {
-                Ok(e) if e.focus_gained() => break,
+                Ok(e) if e.focus_gained() || (e.kind == violet::device::LIFECYCLE && e.value == violet::device::APPS_CHANGED) => {
+                    if matches!(install, InstallState::NeedsPython(_)) && violet::device::has_python() {
+                        install = InstallState::Ready;
+                    }
+                    break;
+                }
                 Ok(e) if e.kind == violet::device::TOUCH_DOWN => {
                     if violet::HOME_BOX.contains(e.x, e.y) {
                         violet::home();
                     } else if selected.is_some() {
-                        if !installing && DETAILS_BACK.contains(e.x, e.y) {
+                        if !matches!(install, InstallState::Installing) && DETAILS_BACK.contains(e.x, e.y) {
                             selected = None;
                             break;
                         }
@@ -194,12 +217,22 @@ fn main() {
                         }
                         if INSTALL.contains(e.x, e.y) {
                             match &detail {
-                                Detail::Python(app) if !installing && !installed => {
-                                    installing = true;
+                                Detail::Python(app) if matches!(install, InstallState::Available | InstallState::NeedsPython(_)) => {
+                                    let retry = match &install {
+                                        InstallState::NeedsPython(request) => Some(request.clone()),
+                                        _ => None,
+                                    };
+                                    install = InstallState::Installing;
                                     message.clear();
                                     let app = app.clone();
                                     let updates = updates.clone();
-                                    std::thread::spawn(move || { let _ = updates.send(Update::Installed(app.install())); });
+                                    std::thread::spawn(move || {
+                                        let result = match retry {
+                                            Some(request) => request.submit(),
+                                            None => app.install(),
+                                        };
+                                        let _ = updates.send(Update::Installed(result));
+                                    });
                                 }
                                 Detail::Native => install_info = true,
                                 _ => {}
@@ -213,7 +246,7 @@ fn main() {
                             selection += 1;
                             let id = selection;
                             detail = Detail::Checking;
-                            installed = false;
+                            install = InstallState::Available;
                             message.clear();
                             let repo = name.clone();
                             let updates = updates.clone();

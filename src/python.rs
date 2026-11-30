@@ -1,5 +1,5 @@
 //! Read a single revision of a Violet Python app. Blob IDs come from the same tree.
-use ring::digest::{digest, SHA256};
+use ring::digest::{digest, Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
 use serde_json::Value;
 use std::{fs, time::{Duration, Instant}};
 
@@ -9,7 +9,7 @@ pub fn hash(bytes: &[u8]) -> String {
     digest(&SHA256, bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-pub fn json(url: &str) -> Result<Value, String> {
+fn json(url: &str) -> Result<Value, String> {
     let r = violet::http::get(url, &[("Accept", "application/vnd.github+json")])
         .map_err(|_| "Couldn't reach GitHub".to_owned())?;
     if r.status != 200 { return Err(format!("GitHub returned HTTP {}", r.status)); }
@@ -34,8 +34,20 @@ impl Blob {
         let url = format!("https://api.github.com/repos/{repo}/git/blobs/{}", self.sha);
         let r = violet::http::get(&url, &[("Accept", "application/vnd.github.raw+json")])
             .map_err(|_| "Download failed".to_owned())?;
-        if r.status != 200 || r.body.len() != self.size { return Err("Incomplete download".into()); }
+        if r.status != 200 { return Err(format!("Download returned HTTP {}", r.status)); }
+        self.verify(&r.body)?;
         Ok(r.body)
+    }
+
+    fn verify(&self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.len() != self.size { return Err("Incomplete download".into()); }
+        // GitHub identifies Git blobs by SHA-1 over the object header and body.
+        let mut hash = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
+        hash.update(format!("blob {}\0", self.size).as_bytes());
+        hash.update(bytes);
+        let id: String = hash.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        if !self.sha.eq_ignore_ascii_case(&id) { return Err("Download does not match repository".into()); }
+        Ok(())
     }
 }
 
@@ -47,26 +59,42 @@ pub struct App {
 }
 
 pub fn discover(repo: &str) -> Result<Option<App>, String> {
-    let tree = json(&format!("https://api.github.com/repos/{repo}/git/trees/HEAD?recursive=1"))?;
-    from_tree(repo, &tree)
+    let base = format!("https://api.github.com/repos/{repo}/git/trees");
+    discover_with(repo, |revision| json(&format!("{base}/{revision}")))
 }
 
-fn from_tree(repo: &str, tree: &Value) -> Result<Option<App>, String> {
+fn entries(tree: &Value) -> Result<&[Value], String> {
     if tree["truncated"] == true { return Err("Repository tree incomplete".into()); }
-    let entries = tree["tree"].as_array().ok_or("Missing GitHub tree")?;
-    let dir = if entries.iter().any(|e| e["path"] == "main.py") { String::new() } else {
-        let mut matches = entries.iter().filter_map(|e| e["path"].as_str()?.strip_prefix("python/")?.strip_suffix("/main.py"))
-            .filter(|s| !s.is_empty() && !s.contains('/'));
-        let Some(name) = matches.next() else { return Ok(None) };
-        if matches.next().is_some() { return Err("Multiple Python apps in repo".into()); }
-        format!("python/{name}/")
+    tree["tree"].as_array().map(Vec::as_slice).ok_or_else(|| "Missing GitHub tree".into())
+}
+
+fn discover_with(repo: &str, mut get: impl FnMut(&str) -> Result<Value, String>) -> Result<Option<App>, String> {
+    let root = get("HEAD")?;
+    let files = entries(&root)?;
+    if files.iter().any(|e| e["path"] == "main.py") {
+        return from_dir(repo, files, "").map(Some);
+    }
+    let Some(python) = files.iter().find(|e| e["path"] == "python" && e["type"] == "tree") else {
+        return Ok(None);
     };
-    Ok(Some(App {
+    let id = python["sha"].as_str().filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("Invalid Python directory")?;
+    let subtree = get(&format!("{id}?recursive=1"))?;
+    let files = entries(&subtree)?;
+    let mut dirs = files.iter().filter_map(|e| e["path"].as_str()?.strip_suffix("/main.py"))
+        .filter(|dir| !dir.is_empty() && !dir.contains('/'));
+    let Some(dir) = dirs.next() else { return Ok(None); };
+    if dirs.next().is_some() { return Err("Multiple Python apps in repo".into()); }
+    from_dir(repo, files, &format!("{dir}/")).map(Some)
+}
+
+fn from_dir(repo: &str, entries: &[Value], dir: &str) -> Result<App, String> {
+    Ok(App {
         repo: repo.into(),
         script: blob(entries, &format!("{dir}main.py"), LIMIT)?.ok_or("Missing main.py")?,
         manifest: blob(entries, &format!("{dir}manifest.txt"), 2048)?,
         title: blob(entries, &format!("{dir}app.txt"), 512)?,
-    }))
+    })
 }
 
 fn package(source: &[u8], manifest: Option<&[u8]>) -> Result<Vec<u8>, String> {
@@ -86,7 +114,7 @@ fn package(source: &[u8], manifest: Option<&[u8]>) -> Result<Vec<u8>, String> {
 }
 
 impl App {
-    pub fn install(&self) -> Result<String, String> {
+    pub fn install(&self) -> Result<InstallRequest, String> {
         let manifest = self.manifest.as_ref().map(|b| b.download(&self.repo)).transpose()?;
         let data = package(&self.script.download(&self.repo)?, manifest.as_deref())?;
         let title = match &self.title {
@@ -98,31 +126,37 @@ impl App {
         let name = format!("py{}", &hash(self.repo.to_ascii_lowercase().as_bytes())[..10]);
         let sum = hash(&data);
         let path = format!("/tmp/get-{sum}");
-        let result = (|| {
-            fs::write(&path, &data).map_err(|_| "Couldn't save download")?;
-            let cmd = format!("install-app {name} {sum} {title}");
-            let start = Instant::now();
-            loop {
-                let answer = match violet::sys("consent install-apps").as_str() {
-                    "allow" => violet::sys(&cmd),
-                    "pending" => "pending".into(),
-                    "deny" => return Err("Install permission denied".into()),
-                    _ => return Err("Update VioletOS to install".into()),
-                };
-                match answer.as_str() {
-                    "ok" => return Ok("Installed on Home".into()),
-                    "needs-python" => return Ok("Pair a Mac to add Python".into()),
-                    "queued-python" => return Ok("Waiting for Mac to add Python".into()),
-                    "pending" | "error busy" if start.elapsed() < Duration::from_secs(120) => std::thread::sleep(Duration::from_millis(300)),
-                    "pending" | "error busy" => return Err("Permission timed out".into()),
-                    "" => return Err("Installer unavailable".into()),
-                    _ if answer.contains("unknown") => return Err("Update VioletOS to install".into()),
-                    _ => return Err(answer.trim_start_matches("error ").into()),
-                }
-            }
-        })();
+        let request = InstallRequest { command: format!("install-app {name} {sum} {title}") };
+        let result = fs::write(&path, &data).map_err(|_| String::from("Couldn't save download"))
+            .and_then(|()| request.submit());
         let _ = fs::remove_file(path);
         result
+    }
+}
+
+/// An identical submission can retry interpreter setup after the download was removed.
+#[derive(Clone)]
+pub struct InstallRequest { command: String }
+
+impl InstallRequest {
+    pub fn submit(self) -> Result<Self, String> {
+        let start = Instant::now();
+        loop {
+            let answer = match violet::sys("consent install-apps").as_str() {
+                "allow" => violet::sys(&self.command),
+                "pending" => "pending".into(),
+                "deny" => return Err("Install permission denied".into()),
+                _ => return Err("Update VioletOS to install".into()),
+            };
+            match answer.as_str() {
+                "ok" => return Ok(self),
+                "pending" | "error busy" if start.elapsed() < Duration::from_secs(120) => std::thread::sleep(Duration::from_millis(300)),
+                "pending" | "error busy" => return Err("Permission timed out".into()),
+                "" => return Err("Installer unavailable".into()),
+                _ if answer.contains("unknown") => return Err("Update VioletOS to install".into()),
+                _ => return Err(answer.trim_start_matches("error ").into()),
+            }
+        }
     }
 }
 
@@ -140,15 +174,28 @@ mod tests {
 
     #[test]
     fn finds_single_app_and_its_matching_metadata() {
-        let nested = tree(&["python/tally/main.py", "python/tally/manifest.txt", "app.txt"]);
-        let app = from_tree("user/tally", &nested).unwrap().unwrap();
+        let id = "c".repeat(40);
+        let nested = json!({"tree": [{"path": "python", "type": "tree", "sha": id}]});
+        let discover = |paths: &[&str]| discover_with("user/apps", |revision| {
+            if revision == "HEAD" { return Ok(nested.clone()); }
+            assert_eq!(revision, format!("{id}?recursive=1"));
+            Ok(tree(paths))
+        });
+        let app = discover(&["tally/main.py", "tally/manifest.txt", "app.txt"]).unwrap().unwrap();
         assert!(app.manifest.is_some() && app.title.is_none());
-        assert!(from_tree("user/rust", &tree(&["src/main.rs"])).unwrap().is_none());
-        assert!(from_tree("user/apps", &tree(&["python/a/main.py", "python/b/main.py"])).is_err());
+        assert!(discover(&["a/main.py", "b/main.py"]).is_err());
+        assert!(discover_with("user/rust", |_| Ok(tree(&["src/main.rs"]))).unwrap().is_none());
         let mut root = tree(&["main.py"]);
-        assert!(from_tree("user/root", &root).unwrap().is_some());
+        assert!(discover_with("user/root", |_| Ok(root.clone())).unwrap().is_some());
         root["tree"][0]["mode"] = json!("120000");
-        assert!(from_tree("user/root", &root).is_err());
+        assert!(discover_with("user/root", |_| Ok(root.clone())).is_err());
+    }
+
+    #[test]
+    fn verifies_git_blob_identity_even_for_equal_length_content() {
+        let blob = Blob { sha: "ce013625030ba8dba906f756967f9e9ca394464a".into(), size: 6 };
+        assert!(blob.verify(b"hello\n").is_ok());
+        assert!(blob.verify(b"other\n").is_err());
     }
 
     #[test]
